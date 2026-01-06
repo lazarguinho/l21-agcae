@@ -10,220 +10,352 @@
 #include <cstdlib>
 #include <limits>
 #include <filesystem>
+#include <chrono>
+
+#include "greedy.hpp"
+#include "decoder.h"
+#include "brkgaAPI/BRKGA.h"
+#include "brkgaAPI/MTRand.h"
 
 using Graph = std::vector<std::vector<int>>;
 
 // ===== Leitora simples de .mtx (Coordinate format) =====
-Graph read_mtx_graph(const std::string& filename, bool undirected = true) {
+Graph read_mtx_graph(const std::string &filename)
+{
     std::ifstream file(filename);
-    if (!file.is_open()) {
+    if (!file.is_open())
         throw std::runtime_error("Erro ao abrir arquivo .mtx: " + filename);
-    }
 
     std::string line;
-    // pular comentários (%)
-    while (std::getline(file, line)) {
-        if (!line.empty() && line[0] != '%') break;
+
+    // 1) ler a primeira linha %%MatrixMarket
+    if (!std::getline(file, line))
+        throw std::runtime_error("Arquivo .mtx vazio: " + filename);
+
+    // 2) pular comentários (%) até achar dimensões
+    while (std::getline(file, line))
+    {
+        if (!line.empty() && line[0] != '%')
+            break;
     }
 
     // dimensões
     std::istringstream dims(line);
-    int rows = 0, cols = 0, edges = 0;
-    dims >> rows >> cols >> edges;
-
-    if (rows <= 0 || cols <= 0) {
+    int rows = 0, cols = 0, nnz = 0;
+    dims >> rows >> cols >> nnz;
+    if (rows <= 0 || cols <= 0)
         throw std::runtime_error("Dimensões inválidas no cabeçalho do .mtx");
-    }
 
     Graph g(rows);
+
     int u, v;
-    for (int i = 0; i < edges; ++i) {
-        file >> u >> v;
-        // converter para 0-based
+    int val; // ignora o valor, mas precisa consumir!
+    for (int i = 0; i < nnz; ++i)
+    {
+        if (!(file >> u >> v >> val))
+            throw std::runtime_error("Falha ao ler entrada (esperava 3 colunas) em: " + filename);
+
         --u; --v;
         if (u < 0 || u >= rows || v < 0 || v >= rows) continue;
+
+        // como é symmetric, espelha (e evita duplicar laço)
         g[u].push_back(v);
-        if (undirected && u != v) g[v].push_back(u);
+        if (u != v) g[v].push_back(u);
     }
+
     return g;
 }
 
 template <class T>
-void print_vec(std::ofstream& out, const std::vector<T>& v, const char* name) {
+void print_vec(std::ofstream &out, const std::vector<T> &v, const char *name)
+{
     out << name << " = [";
-    for (size_t i = 0; i < v.size(); ++i) {
+    for (size_t i = 0; i < v.size(); ++i)
+    {
         out << v[i];
-        if (i + 1 < v.size()) out << ", ";
+        if (i + 1 < v.size())
+            out << ", ";
     }
     out << "]\n";
 }
 
-struct Options {
+struct Options
+{
     std::string file;
-    bool undirected = true;  // default: undirected
+    unsigned n;          // size of chromosome
+    unsigned p = 100;         // population size
+    double pe = 0.2;          // elite set size
+    double pm = 0.1;          // mutant set size
+    double rhoe = 0.5;        // recombination probability
+    unsigned K = 6;           // number of parallel populations
+    unsigned MAXT = 6;        // maximum number of threads
+    unsigned X_INTVL = 100;   // exchange best individual every X_INTVL generations
+    unsigned X_NUMBER = 2;    // number of best individuals to exchange
+    unsigned MAX_GENS = 1000; // maximum number of generations
+    double MAX_STAGT = 400;   // maximum number of stagnation generations
     size_t runs = 1;
     bool show_help = false;
-
-    unsigned n = 10;		    // size of chromosomes
-	unsigned p = 100;		    // size of population
-	double pe = 0.20;		    // fraction of population to be the elite-set
-	double pm = 0.10;		    // fraction of population to be replaced by mutants
-	double rhoe = 0.70;	        // probability that offspring inherit an allele from elite parent
-	unsigned K = 2;		        // number of independent populations
-	unsigned MAXT = 2;	        // number of threads for parallel decoding
-	unsigned X_INTVL = 100;	    // exchange best individuals at every 100 generations
-	unsigned X_NUMBER = 2;	    // exchange top 2 best
-	unsigned MAX_GENS = 1000;	// maximum number of generations
-	unsigned MAX_STAGT = 400;   // number of stagnation
 };
 
-void print_usage(const char* prog) {
+void print_usage(const char *prog)
+{
     std::cout <<
-R"(Uso:
+        R"(Uso:
   )" << prog << R"( <caminho.mtx> [opções]
 
 Posicional:
   <caminho.mtx>            Arquivo Matrix Market (.mtx)
 
 Opções:
-  --opx, -x <cx|ox|pmx>    Operador de crossover (padrão: cx)
-  --opm, -m <em|dm|ivm|sm|ism|sim>
-                           Operador de mutação (padrão: em)
-  --pop <N>                Tamanho da população (padrão: 20)
-  --gens <N>               Número de gerações (padrão: 100)
-  --mut <r>                Taxa de mutação [0..1] (padrão: 0.10)
-  --cr <r>                 Taxa de cruzamento [0..1] (padrão: 1.0)
+  -h, --help               Mostra esta ajuda
+
   --runs <N>               Número de execuções (padrão: 1)
-  --undirected, -u         Lê o grafo como não-direcionado
-  --directed, -d           Lê o grafo como direcionado (padrão)
-  --help, -h               Mostra esta ajuda
+
+  --p <N>                  population size
+  --pe <x>                 elite fraction
+  --pm <x>                 mutant fraction
+  --rhoe <x>               recombination probability
+  --K <N>                  number of parallel populations
+  --MAXT <N>               maximum threads
+  --X_INTVL <N>            exchange interval
+  --X_NUMBER <N>           number of best individuals to exchange
+  --MAX_GENS <N>           maximum generations
+  --MAX_STAGT <x>          maximum stagnation gens
 
 Exemplo:
-  )" << prog << R"( data/NR_DIMACS/johnson8-2-4.mtx --opx cx --opm em --pop 50 --gens 300 --mut 0.15 --runs 5 --undirected
+  )" << prog << R"( data/NR_DIMACS/johnson8-2-4.mtx --runs 10 --out results.log
 )";
 }
 
-Options parse_args(int argc, char** argv) {
+static size_t to_size(const std::string &s, const std::string &flag_name)
+{
+    try
+    {
+        unsigned long long v = std::stoull(s);
+        return static_cast<size_t>(v);
+    }
+    catch (...)
+    {
+        throw std::runtime_error("Valor inválido para " + flag_name + ": " + s);
+    }
+}
+
+static unsigned to_u32(const std::string &s, const std::string &flag_name)
+{
+    try
+    {
+        unsigned long long v = std::stoull(s);
+        if (v > std::numeric_limits<unsigned>::max())
+            throw std::out_of_range("overflow");
+        return static_cast<unsigned>(v);
+    }
+    catch (...)
+    {
+        throw std::runtime_error("Valor inválido para " + flag_name + ": " + s);
+    }
+}
+
+static double to_double(const std::string &s, const std::string &flag_name)
+{
+    try
+    {
+        return std::stod(s);
+    }
+    catch (...)
+    {
+        throw std::runtime_error("Valor inválido para " + flag_name + ": " + s);
+    }
+}
+
+Options parse_args(int argc, char **argv)
+{
     Options opt;
-    auto need_value = [&](int& i, const char* flag){
-        if (i + 1 >= argc) throw std::runtime_error(std::string("Faltando valor para ")+flag);
+    auto need_value = [&](int &i, const char *flag)
+    {
+        if (i + 1 >= argc)
+            throw std::runtime_error(std::string("Faltando valor para ") + flag);
         return std::string(argv[++i]);
     };
 
-    for (int i = 1; i < argc; ++i) {
+    for (int i = 1; i < argc; ++i)
+    {
         std::string a = argv[i];
-        if (a == "-h" || a == "--help") {
+        if (a == "-h" || a == "--help")
+        {
             opt.show_help = true;
-        } else if (a == "-x" || a == "--opx") {
-            opt.opx = need_value(i, a.c_str());
-        } else if (a == "-m" || a == "--opm") {
-            opt.opm = need_value(i, a.c_str());
-        } else if (a == "--pop") {
-            opt.pop = static_cast<size_t>(std::stoul(need_value(i, a.c_str())));
-        } else if (a == "--gens") {
-            opt.gens = static_cast<size_t>(std::stoul(need_value(i, a.c_str())));
-        } else if (a == "--mut") {
-            opt.mut = std::stod(need_value(i, a.c_str()));
-            if (opt.mut < 0.0 || opt.mut > 1.0) throw std::runtime_error("--mut fora do intervalo [0,1]");
-        } else if (a == "--cr") {
-            opt.cr = std::stod(need_value(i, a.c_str()));
-            if (opt.cr < 0.0 || opt.cr > 1.0) throw std::runtime_error("--cr fora do intervalo [0,1]");
-        } else if (a == "--runs") {
-            opt.runs = static_cast<size_t>(std::stoul(need_value(i, a.c_str())));
-            if (opt.runs < 1) throw std::runtime_error("--runs deve ser >= 1");
-        } else if (a == "-u" || a == "--undirected") {
-            opt.undirected = true;
-        } else if (a == "-d" || a == "--directed") {
-            opt.undirected = false;
-        } else if (!a.empty() && a[0] == '-') {
+        }
+        else if (a == "--runs")
+        {
+            std::string v = need_value(i, a.c_str());
+            opt.runs = to_size(v, a);
+        }
+        else if (a == "--p")
+        {
+            opt.p = to_u32(need_value(i, a.c_str()), a);
+        }
+        else if (a == "--pe")
+        {
+            opt.pe = to_double(need_value(i, a.c_str()), a);
+        }
+        else if (a == "--pm")
+        {
+            opt.pm = to_double(need_value(i, a.c_str()), a);
+        }
+        else if (a == "--rhoe")
+        {
+            opt.rhoe = to_double(need_value(i, a.c_str()), a);
+        }
+        else if (a == "--K")
+        {
+            opt.K = to_u32(need_value(i, a.c_str()), a);
+        }
+        else if (a == "--MAXT")
+        {
+            opt.MAXT = to_u32(need_value(i, a.c_str()), a);
+        }
+        else if (a == "--X_INTVL")
+        {
+            opt.X_INTVL = to_u32(need_value(i, a.c_str()), a);
+        }
+        else if (a == "--X_NUMBER")
+        {
+            opt.X_NUMBER = to_u32(need_value(i, a.c_str()), a);
+        }
+        else if (a == "--MAX_GENS")
+        {
+            opt.MAX_GENS = to_u32(need_value(i, a.c_str()), a);
+        }
+        else if (a == "--MAX_STAGT")
+        {
+            opt.MAX_STAGT = to_double(need_value(i, a.c_str()), a);
+        }
+        else if (!a.empty() && a[0] == '-')
+        {
             throw std::runtime_error("Flag desconhecida: " + a);
-        } else {
+        }
+        else
+        {
             // primeiro argumento não-flag é o arquivo
-            if (opt.file.empty()) opt.file = a;
-            else throw std::runtime_error("Vários caminhos de arquivo informados: " + opt.file + " e " + a);
+            if (opt.file.empty())
+                opt.file = a;
+            else
+                throw std::runtime_error("Vários caminhos de arquivo informados: " + opt.file + " e " + a);
         }
     }
     return opt;
 }
 
-int main(int argc, char** argv) {
-    try {
+int main(int argc, char **argv)
+{
+    try
+    {
         Options opt = parse_args(argc, argv);
-        if (opt.show_help || opt.file.empty()) {
+        if (opt.show_help || opt.file.empty())
+        {
             print_usage(argv[0]);
             return opt.show_help ? 0 : 1;
         }
+        double overall_best = std::numeric_limits<double>::max();
 
         std::filesystem::create_directories("results");
         std::string base = std::filesystem::path(opt.file).filename().string();
         std::string outname = "results/" + base + "_result.txt";
 
         std::ofstream out(outname);
-        if (!out.is_open()) {
+        if (!out.is_open())
+        {
             throw std::runtime_error("Erro ao criar arquivo de saída: " + outname);
         }
 
+        // ---- Mapear strings -> operadores ----
+
         // ---- Ler grafo ----
-        Graph g = read_mtx_graph(opt.file, opt.undirected);
+        Graph g = read_mtx_graph(opt.file);
 
-        // ---- Parâmetros do GA ----
-        const int n = static_cast<int>(g.size());
-        std::vector<int> node_ids(n);
-        std::iota(node_ids.begin(), node_ids.end(), 0);
+        out << "===== RESULTADO BRKGA L(2,1) =====\n";
+        out << "Arquivo: " << opt.file << "\n";
+        // out << "Crossover: " << opt.opx << " | Mutação: " << opt.opm
+        //     << " | pop=" << opt.pop << " | gens=" << opt.gens << " | mut=" << opt.mut << " | cr=" << opt.cr << " | runs=" << opt.runs << "\n";
 
-        out << "===== RESULTADO GA L(2,1) =====\n";
-        out << "Arquivo: " << opt.file << (opt.undirected ? " (undirected)\n" : " (directed)\n");
-        out << "Crossover: " << opt.opx << " | Mutação: " << opt.opm
-                  << " | pop=" << opt.pop << " | gens=" << opt.gens << " | mut=" << opt.mut << " | cr=" << opt.cr << " | runs=" << opt.runs << "\n";
-
-        GAResult best_overall;
-        int best_span = std::numeric_limits<int>::max();
-        bool has_best = false;
-
-        for (size_t r = 0; r < opt.runs; ++r) {
+        for (size_t r = 0; r < opt.runs; ++r)
+        {
             out << "\n----- Execução #" << r + 1 << " -----\n";
+
+            Decoder decoder(g);
+            decoder.clear_convergence();
+
+            const long unsigned rngSeed = r;
+            MTRand rng(rngSeed);
+
+            opt.n = static_cast<unsigned>(g.size());
+
+            BRKGA<Decoder, MTRand> ga(opt.n, opt.p, opt.pe, opt.pm, opt.rhoe, decoder, rng, opt.K, opt.MAXT);
+
+            auto begin = std::chrono::high_resolution_clock::now();
+            const auto TIME_LIMIT = std::chrono::minutes(15);
+
+            unsigned generation = 0;
+            unsigned stagnant_count = 0;
+
+            double bestFitness = std::numeric_limits<double>::max();
+
+            do
+            {
+                ga.evolve();
+
+                if (bestFitness > ga.getBestFitness())
+                {
+                    bestFitness = ga.getBestFitness();
+                    stagnant_count = 0;
+                }
+                else
+                {
+                    stagnant_count++;
+                }
+
+                decoder.push_convergence(static_cast<int>(bestFitness));
+
+                if ((++generation) % opt.X_INTVL == 0)
+                {
+                    ga.exchangeElite(opt.X_NUMBER);
+                }
+
+                auto now = std::chrono::high_resolution_clock::now();
+                if (now - begin >= TIME_LIMIT) {
+                    out << "[INFO] Time limit atingido: 15 minutos. Parando a run.\n";
+                    break;
+                }
+
+            } while (generation < opt.MAX_GENS && stagnant_count < opt.MAX_STAGT);
+
+            if (generation >= opt.MAX_GENS) out << "[INFO] Parou por MAX_GENS.\n";
+            else if (stagnant_count >= opt.MAX_STAGT) out << "[INFO] Parou por estagnação.\n";
+            // se caiu no time limit, já escreveu a mensagem no break
             
-            GAResult res = genetic_algorithm_labeling(
-                g,
-                node_ids,
-                opt.pop,
-                opt.gens,
-                opt.mut,
-                opt.cr,
-                cross,
-                mut_op
-            );
+            auto end = std::chrono::high_resolution_clock::now();
+            auto elapsed_time = std::chrono::duration_cast<std::chrono::milliseconds>(end - begin);
 
-            out << "Span (lambda): " << res.span_value << "\n";
-            print_vec(out, res.best_order, "best_order");
-            print_vec(out, res.labeling,   "labeling");
-            print_vec(out, res.span_per_generation, "convergência");
+            out << "Tempo de execução: " << elapsed_time.count() << "ms\n";
+            const std::vector<double> bestChromosome = ga.getBestChromosome();
+            const double best = ga.getBestFitness();
 
-            if (res.span_value < best_span) {
-                best_span = res.span_value;
-                best_overall = res;
-                has_best = true;
-            }
+            decoder.decode(bestChromosome);
 
-            out << "================================\n";
+            overall_best = std::min(overall_best, best);
+
+            out << "Span (lambda): " << best << "\n";
+            print_vec(out, decoder.best_order(), "best_order");
+            print_vec(out, decoder.labeling(), "labeling");
+            print_vec(out, decoder.convergence(), "convergência");
         }
 
-        // ---- Executa GA ----
-        
-        
-        out << "\n----- Melhor execução -----\n";
-        if (has_best) {
-            out << "Span (lambda): " << best_span << "\n";
-            std::cout << best_span << "\n";
-            print_vec(out, best_overall.best_order, "best_order");
-            print_vec(out, best_overall.labeling,   "labeling");
-        } else {
-            out << "Nenhum resultado encontrado.\n";
-        }
+        out << "\n===== FIM =====\n";
+        std::cout << overall_best;
 
         return 0;
-
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception &e)
+    {
         std::cerr << "Erro: " << e.what() << '\n';
         return 1;
     }
